@@ -1,0 +1,24 @@
+{
+	"compilerOptions": {
+		"noEmit": true,
+		"skipLibCheck": true,
+		"module": "esnext",
+		"moduleResolution": "bundler",
+		"target": "es2022",
+		"lib": ["es2022", "dom"],
+		"strict": true,
+		"types": ["node"],
+		"typeRoots": [
+			"/Users/1900th/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@types"
+		],
+		"paths": {
+			"@earendil-works/pi-coding-agent": [
+				"/Users/1900th/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"
+			],
+			"@earendil-works/pi-ai": [
+				"/Users/1900th/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-ai/dist/index.d.ts"
+			]
+		}
+	},
+	"include": ["pi-deck-advisor.ts"]
+}
