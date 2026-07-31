@@ -953,17 +953,31 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 	});
 
 	// 手动顾问模式入口：input 事件识别「打开/进入顾问模式」→ 选模型（任务可后续输入）；「退出顾问模式」→ 直接退出
+	// 注意：PiDeck 的状态机靠 agent 事件驱动，input 事件 handled（无 agent run）会让它永远停在「处理中」。
+	// 因此所有原本 handled 的分支改为 transform 一条轻量确认消息，触发一次极短 agent run，让轮次正常流转。
+	// QUIET_ACK 文本刻意避开「顾问/设计/方案/架构」等词，防止被自动蓝图判定误命中。
+	const QUIET_ACK = "[系统] 状态已更新，无需执行任何操作。请仅回复：✓";
+	// ENTER_ACK 仅用于「进入顾问模式后挂起」的确认：此时 pendingAdvisorTask 非空，before_agent_start
+	// 走手动蓝图分支，不会执行关键词判定，含「顾问模式」不会误触发自动蓝图。
+	const ENTER_ACK = "[系统] 状态已更新，无需执行任何操作。请仅回复：已进入顾问模式🕶";
+	// EXIT_ACK 用于「退出顾问模式」的确认：退出时 setAdvisorEnabled(false) 已将 config.enabled 置 false，
+	// before_agent_start 的自动蓝图判定（config.enabled && …）随之停用，含「顾问模式」不会误触发。
+	const EXIT_ACK = "[系统] 状态已更新，无需执行任何操作。请仅回复：已退出顾问模式🕶";
+	// CANCEL_ACK 用于「取消模型选择弹窗」的确认：取消后 config.enabled 保持原值（可能仍为 true），
+	// 文案必须避开「顾问/设计/方案/架构」等自动蓝图触发词，任何 enabled 状态下都不会误触发。
+	const CANCEL_ACK = "[系统] 状态已更新，无需执行任何操作。请仅回复：已取消模型选择";
+
 	pi.on("input", async (event, ctx) => {
 		if (event.source === "extension") return; // 扩展注入的消息不触发
 		pendingReReview = false; // 用户新输入 → 放弃旧任务的复验
 
 		const text = event.text.trim();
-		// 退出：清除挂起并关闭顾问，直接结束本轮对话，不进入 LLM
+		// 退出：清除挂起并关闭顾问，轻量确认后结束轮次
 		const isExit = /^(?:退出|关闭|关掉)顾问模式$/.test(text);
 		if (isExit) {
 			pendingAdvisorTask = null;
 			await setAdvisorEnabled(ctx, false, "已退出顾问模式（蓝图/破局/验收均已关闭）");
-			return { action: "handled" as const };
+			return { action: "transform" as const, text: EXIT_ACK };
 		}
 
 		// 进入顾问模式：仅整句为「触发词」或「触发词:任务」形态，
@@ -973,18 +987,18 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 			const taskText = (enterMatch?.[2] ?? "").trim();
 			// 已在顾问模式挂起中：补充任务文本，不再重复弹模型选择
 			if (pendingAdvisorTask && !pendingAdvisorTask.task) {
-				if (!taskText) return { action: "handled" as const };
+				if (!taskText) return { action: "transform" as const, text: QUIET_ACK };
 				pendingAdvisorTask.task = taskText;
 				ctx.ui.notify(`已接收顾问任务（${modelKey(pendingAdvisorTask.model)}），正在生成施工蓝图…`, "info");
 				return { action: "transform" as const, text: taskText };
 			}
 			await startAdvisorTask(ctx, taskText);
 			if (!pendingAdvisorTask) {
-				// 用户取消选择 → 本轮消息不发送，避免「顾问模式」字样进入 LLM
-				return { action: "handled" as const };
+				// 用户取消选择 → 轻量确认，避免「顾问模式」字样进入 LLM
+				return { action: "transform" as const, text: CANCEL_ACK };
 			}
-			// 有任务：剥离触发词放行；无任务：等待下一条输入，本条不发消息
-			if (!pendingAdvisorTask.task) return { action: "handled" as const };
+			// 有任务：剥离触发词放行；无任务：等待下一条输入，本条轻量确认（回复「已进入顾问模式🕶」）
+			if (!pendingAdvisorTask.task) return { action: "transform" as const, text: ENTER_ACK };
 			return { action: "transform" as const, text: pendingAdvisorTask.task };
 		}
 
