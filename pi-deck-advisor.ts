@@ -472,7 +472,7 @@ async function buildProjectOverview(cwd: string): Promise<string> {
 	return lines.join("\n");
 }
 
-function buildRecentContext(ctx: ExtensionContext, maxChars: number): string {
+function buildRecentContext(ctx: ExtensionContext): string {
 	const parts: string[] = [];
 	for (const entry of ctx.sessionManager.getBranch()) {
 		if (entry.type !== "message") continue;
@@ -518,7 +518,7 @@ async function buildBlueprintInput(pi: ExtensionAPI, ctx: ExtensionContext, task
 		}
 		if (parts.length > 0) sections.push(`## 用户提及的文件\n${parts.join("\n\n")}`);
 	}
-	sections.push(`## 最近会话（精简）\n${buildRecentContext(ctx, 2000)}`);
+	sections.push(`## 最近会话（精简）\n${buildRecentContext(ctx)}`);
 	return sections.join("\n\n");
 }
 
@@ -646,7 +646,7 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 	/** 连续失败计数（turn 去重） */
 	let errorCount = 0;
 	/** 记录错误的 turn，避免并行工具一次报错算多次 */
-	let errorTurn = -1;
+	let errorTurn = -2; // 与 currentTurnIndex 初始值错开，避免首个错误被「同 turn 去重」吞掉
 	let currentTurnIndex = -1;
 	/** 每任务只破局一次 */
 	let bailoutDone = false;
@@ -749,6 +749,21 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 		refreshAdvisorStatus(ctx);
 	}
 
+	/** 会话级挂起状态重置（session_start / session_shutdown 共用） */
+	function resetSessionState(): void {
+		pendingAdvisorTask = null;
+		pendingReReview = false;
+		settledDisplay = null;
+	}
+
+	/** 重置配置为默认（菜单与 /advisor reset 共用） */
+	async function resetConfig(ctx: ExtensionContext): Promise<void> {
+		config = { ...DEFAULT_CONFIG };
+		await saveConfig(config);
+		ctx.ui.notify("顾问配置已重置为默认", "info");
+		refreshAdvisorStatus(ctx);
+	}
+
 	/** 进入手动顾问模式：选模型；任务可随触发词一并传入，也可稍后在输入框输入 */
 	async function startAdvisorTask(ctx: ExtensionContext, task: string): Promise<void> {
 		const model = await pickAdvisorModel(ctx);
@@ -795,12 +810,7 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 		}
 		if (choice.startsWith("⏸")) return setAdvisorEnabled(ctx, false, "顾问已关闭（蓝图/破局/验收均不再调用）");
 		if (choice.startsWith("▶️")) return setAdvisorEnabled(ctx, true, "顾问已开启");
-		if (choice.startsWith("🔄")) {
-			config = { ...DEFAULT_CONFIG };
-			await saveConfig(config);
-			ctx.ui.notify("顾问配置已重置为默认", "info");
-			refreshAdvisorStatus(ctx);
-		}
+		if (choice.startsWith("🔄")) return resetConfig(ctx);
 	}
 
 	async function setupDirector(ctx: ExtensionContext): Promise<void> {
@@ -826,7 +836,6 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 					: []),
 				`定向验收: ${config.reviewImportantWrites ? "开" : "关"}`,
 				`自动蓝图: ${config.autoBlueprint ? "开" : "关"}（重要设计/决策/高风险任务自动介入）`,
-				`蓝图阈值: ${config.blueprintThreshold}（保留字段，自动触发未启用）`,
 				`当前主模型: ${current}`,
 				`待处理顾问任务: ${pendingAdvisorTask ? truncate(pendingAdvisorTask.task, 40) : "无"}`,
 				`配置位置: ${configPath()}`,
@@ -895,11 +904,7 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 				case "test":
 					return testAdvisor(ctx);
 				case "reset":
-					config = { ...DEFAULT_CONFIG };
-					await saveConfig(config);
-					ctx.ui.notify("顾问配置已重置为默认", "info");
-					refreshAdvisorStatus(ctx);
-					return;
+					return resetConfig(ctx);
 				default:
 					ctx.ui.notify(`未知子命令：${sub}（可用：setup / model / on / off / review / status / test / reset / blueprint）`, "warning");
 			}
@@ -913,9 +918,7 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 		// 按需顾问模式：每次 agent 启动/新会话默认关闭，不恢复文件里的历史开关值；
 		// 用户显式进入（「顾问模式」/ /advisor blueprint / /advisor on）后才开启
 		config.enabled = false;
-		pendingAdvisorTask = null;
-		pendingReReview = false;
-		settledDisplay = null;
+		resetSessionState();
 		lastBlueprint = null;
 		advisorCallCount = 0;
 		refreshAdvisorStatus(ctx);
@@ -947,9 +950,7 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 		}
 		// agent 关闭/会话结束：强制退出顾问模式，清空挂起状态，不泄漏到下一个会话
 		config.enabled = false;
-		pendingAdvisorTask = null;
-		pendingReReview = false;
-		settledDisplay = null;
+		resetSessionState();
 	});
 
 	// 手动顾问模式入口：input 事件识别「打开/进入顾问模式」→ 选模型（任务可后续输入）；「退出顾问模式」→ 直接退出
@@ -985,9 +986,10 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 
 		// 进入顾问模式：仅整句为「触发词」或「触发词:任务」形态，
 		// 避免「顾问模式是干什么的」这类普通提问误触发弹窗
-		const enterMatch = /^((?:打开|开启|进入)?顾问模式)(?:[:：]\s*(.*))?$/.exec(text);
-		if (enterMatch || text === "打开") {
-			const taskText = (enterMatch?.[2] ?? "").trim();
+		// 「打开/开启/进入」可单独使用，也可带「顾问模式」与任务
+		const enterMatch = /^(?:(?:打开|开启|进入)(?:顾问模式)?|顾问模式)(?:[:：]\s*(.*))?$/.exec(text);
+		if (enterMatch) {
+			const taskText = (enterMatch?.[1] ?? "").trim();
 			// 已在顾问模式挂起中：补充任务文本，不再重复弹模型选择
 			if (pendingAdvisorTask && !pendingAdvisorTask.task) {
 				if (!taskText) return { action: "transform" as const, text: QUIET_ACK };
@@ -1006,8 +1008,8 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 		}
 
 		// 顾问模式挂起中（已选模型、未给任务）：把本条输入作为任务放行
-		if (pendingAdvisorTask && !pendingAdvisorTask.task && event.text.trim() && !event.text.trim().startsWith("/")) {
-			pendingAdvisorTask.task = event.text.trim();
+		if (pendingAdvisorTask && !pendingAdvisorTask.task && text && !text.startsWith("/")) {
+			pendingAdvisorTask.task = text;
 			ctx.ui.notify(`已接收顾问任务（${modelKey(pendingAdvisorTask.model)}），正在生成施工蓝图…`, "info");
 		}
 	});
@@ -1082,7 +1084,7 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 		bailoutDone = false;
 		failures = [];
 		ledger.length = 0;
-		errorTurn = -1;
+		errorTurn = -2;
 		advisorFailNotified = false;
 	});
 
