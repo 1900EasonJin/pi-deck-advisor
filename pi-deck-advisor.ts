@@ -273,6 +273,9 @@ function isDesignTask(text: string): boolean {
 }
 
 /** 判断当前是否处于 PiDeck Plan 模式（规划中）或执行阶段（已有计划） */
+// 软耦合：依赖 pi-deck-plan-mode 扩展注入消息的 customType（当前与
+// ~/.pi/agent/extensions/pi-deck-plan-mode.ts 一致）。若该扩展改名，此判定
+// 静默失效——后果仅为 Plan 模式下也调一次顾问，不阻断任务。
 function isPlanModeActive(ctx: ExtensionContext): boolean {
 	const entries = ctx.sessionManager.getEntries();
 	// 从最新往旧扫：先碰到 Plan 注入消息 → 模式激活；先碰到普通用户消息 → 已退出
@@ -474,7 +477,10 @@ async function buildProjectOverview(cwd: string): Promise<string> {
 
 function buildRecentContext(ctx: ExtensionContext): string {
 	const parts: string[] = [];
-	for (const entry of ctx.sessionManager.getBranch()) {
+	// getBranch() 为 root→leaf（旧→新），须倒序遍历才能取到「最近」的消息
+	const branch = ctx.sessionManager.getBranch();
+	for (let i = branch.length - 1; i >= 0 && parts.length < 6; i--) {
+		const entry = branch[i];
 		if (entry.type !== "message") continue;
 		const message = entry.message as SessionMessageLike;
 		if (message.role !== "user" && message.role !== "assistant") continue;
@@ -482,9 +488,8 @@ function buildRecentContext(ctx: ExtensionContext): string {
 		const text = extractText(message);
 		if (!text) continue;
 		parts.push(`${message.role === "user" ? "用户" : "助手"}: ${truncate(text, 400)}`);
-		if (parts.length >= 6) break;
 	}
-	return parts.reverse().join("\n") || "(无)";
+	return parts.join("\n") || "(无)";
 }
 
 /** 从任务文本中提取用户 @ 提及的文件 */
@@ -927,9 +932,11 @@ export default function piDeckAdvisorExtension(pi: ExtensionAPI): void {
 		if (configReloadTimer) clearTimeout(configReloadTimer);
 		try {
 			configWatcher = watch(dirname(configPath()), (_event, filename) => {
+				if (!configWatcher) return; // 会话已关闭（shutdown 已关 watcher）：忽略排队事件
 				if (filename !== basename(configPath())) return;
 				clearTimeout(configReloadTimer!);
 				configReloadTimer = setTimeout(async () => {
+					if (!configWatcher) return; // 会话已关闭：timer 竞态防御
 					const wasEnabled = config.enabled; // 外部改文件不干扰会话内开关状态
 					config = await loadConfig();
 					config.enabled = wasEnabled;
