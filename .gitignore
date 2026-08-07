@@ -1,3 +1,5 @@
 index.js
 .compare/
 .pi-subagents/
+node_modules
+.DS_Store
